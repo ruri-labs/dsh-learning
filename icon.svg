@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <radialGradient id="gLearn" cx="35%" cy="28%" r="80%">
+      <stop offset="0%" stop-color="#8BE45B"/>
+      <stop offset="55%" stop-color="#58CC02"/>
+      <stop offset="100%" stop-color="#3F9701"/>
+    </radialGradient>
+    <radialGradient id="gQuiz" cx="35%" cy="28%" r="80%">
+      <stop offset="0%" stop-color="#FFC061"/>
+      <stop offset="55%" stop-color="#FF9600"/>
+      <stop offset="100%" stop-color="#D97C00"/>
+    </radialGradient>
+    <radialGradient id="gReview" cx="35%" cy="28%" r="80%">
+      <stop offset="0%" stop-color="#D3A3FF"/>
+      <stop offset="55%" stop-color="#A855F7"/>
+      <stop offset="100%" stop-color="#7E22CE"/>
+    </radialGradient>
+  </defs>
+  <!-- winding path -->
+  <path d="M40 104 C 40 88, 88 88, 88 70 C 88 52, 40 54, 40 38 C 40 26, 58 22, 70 20"
+        fill="none" stroke="#9AA3AF" stroke-width="4" stroke-linecap="round"
+        stroke-dasharray="1 10" opacity="0.9"/>
+  <!-- nodes: bottom to top -->
+  <g>
+    <ellipse cx="40" cy="110" rx="17" ry="6" fill="#000" opacity="0.14"/>
+    <circle cx="40" cy="102" r="17" fill="url(#gLearn)"/>
+    <ellipse cx="34" cy="95" rx="7" ry="4.5" fill="#FFF" opacity="0.4"/>
+    <path d="M33 102 l5 5 l9 -10" fill="none" stroke="#FFF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <g>
+    <ellipse cx="88" cy="76" rx="17" ry="6" fill="#000" opacity="0.14"/>
+    <circle cx="88" cy="68" r="17" fill="url(#gQuiz)"/>
+    <ellipse cx="82" cy="61" rx="7" ry="4.5" fill="#FFF" opacity="0.4"/>
+    <text x="88" y="75" font-family="Arial, sans-serif" font-size="19" font-weight="700" fill="#FFF" text-anchor="middle">?</text>
+  </g>
+  <g>
+    <ellipse cx="40" cy="44" rx="17" ry="6" fill="#000" opacity="0.14"/>
+    <circle cx="40" cy="36" r="17" fill="url(#gReview)"/>
+    <ellipse cx="34" cy="29" rx="7" ry="4.5" fill="#FFF" opacity="0.4"/>
+    <path d="M40 27 a9 9 0 1 1 -8.2 5.3" fill="none" stroke="#FFF" stroke-width="3.6" stroke-linecap="round"/>
+    <path d="M31 27 l1.2 5.6 l5.4 -2.2 z" fill="#FFF"/>
+  </g>
+  <!-- flag at the top -->
+  <g>
+    <path d="M70 24 L70 6" stroke="#6B7280" stroke-width="3.4" stroke-linecap="round"/>
+    <path d="M70 7 L88 12 L70 18 Z" fill="#EF4444"/>
+  </g>
+</svg>

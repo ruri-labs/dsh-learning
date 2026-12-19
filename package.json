@@ -1,0 +1,42 @@
+{
+  "name": "@local/dsh-learning",
+  "version": "0.1.0",
+  "description": "A Duolingo-style learning system: courses of chapters and levels rendered as a winding path of cartoon buttons, learn/quiz/review levels made of Markdown+LaTeX explain pages and single/multi/input question pages with instant grading, hints, retries, wrong-answer analytics, shared reference materials, and a learner profile — managed end to end by the agent through the learning tool, with a main page in the left sidebar's global panel list and a right-sidebar tab that sits beside the conversation.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "dependencies": {
+    "katex": "^0.16.22",
+    "marked": "^15.0.12",
+    "zod": "4.4.3"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  }
+}

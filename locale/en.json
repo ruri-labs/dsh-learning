@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Learning",
+    "description": "A Duolingo-style learning system: courses of chapters and levels rendered as a winding path (learn / quiz / review levels), each level made of Markdown+LaTeX explain pages and single/multi/input question pages with instant grading, hints, retries, plus wrong-answer analytics and strength/weakness tracking. Course content and reference materials are managed by the agent through the learning tool; open the main page from a left-sidebar entry, or dock it in the right sidebar beside the conversation.",
+    "detail": "docs/DETAIL.md"
+  }
+}

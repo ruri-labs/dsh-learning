@@ -1,0 +1,6 @@
+# Learning bundle: a Duolingo-style course system over the profile storage
+# domain, served to the browser half through /api/learning and to the agent
+# through the `learning` tool.
+- insert:
+    - id: learning
+      name: '@local/dsh-learning'
