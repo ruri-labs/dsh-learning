@@ -2,6 +2,8 @@
 
 English | [中文](./README.md)
 
+![dsh-learning banner](./assets/banner.png)
+
 A **Learning** plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH): a Duolingo-style personalized learning system. Courses form a winding path of chapters and levels (learn / quiz / review); each level is made of Markdown+LaTeX explain pages and single/multi/input question pages with instant grading, hints and retries. All course content is written and maintained by the AI agent through the `learning` tool; the learner studies, answers and asks questions.
 
 - **Learning path**: round cartoon 3D level buttons per chapter (learn = green, quiz = orange, review = purple). **Levels are never locked** — jump in any time, mark/unmark complete manually, or answer every question correctly to auto-complete.

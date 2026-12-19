@@ -2,6 +2,8 @@
 
 [English](./README.en.md) | 中文
 
+![dsh-learning banner](./assets/banner.png)
+
 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）的「學習」插件：多鄰國風格的個人化學習系統。課程由章節與關卡組成的學習路徑（學習／測驗／複習三種關卡），關卡內是支援 Markdown 與 LaTeX 的說明頁與單選／多選／輸入題，即時判題、提示與重試。課程內容完全由 AI 代理透過 `learning` 工具建立與維護；使用者負責學習、作答、提問。
 
 - **學習路徑**：章節分區內的圓形卡通立体關卡按鈕（學習＝綠、測驗＝橙、複習＝紫）；**關卡沒有鎖定**，隨時可進、可隨時手動標記或取消完成，全部題目答對也會自動完成。
