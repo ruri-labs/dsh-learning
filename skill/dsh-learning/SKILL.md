@@ -104,7 +104,7 @@ id 欄位（`id`/`courseId`/`chapterId`/`levelId`/`pageId`/`scope`）放外層�
 - 建立/調整課程前必讀 `profile-get`；使用者的背景、目標、時間安排写進對應 profile（经使用者同意或明示時用 `profile-set` 更新）。
 - `analytics` 的 wrongBook 是複習material：未解決的錯題集中在哪些 tags → 建 `review` 關卡或補救性說明頁；弱項 tag（正確率低）→ 加强该知識點的例題與練習。
 - 使用者要求「調整難度/加緊/改為簡短」→ `level-update`（summary/kind）＋ `page-update` 改內容；不要刪除重來，保留作答記錄。
-- 使用者在學習頁按「問AI 助手」→ prompt 自带【學習提問】與 courseId/levelId/pageId；先 `page-get` 读該頁內容再回答。使用者只說「這頁有問題」之類時用 `context` 找位置。
+- 使用者在學習頁按「問AI 助手」→ prompt 自带【學習提問】與 courseId/levelId/pageId，**並明示要求先 `page-get` 讀該頁內容再回答**——照做，不要憑印象答；使用者只說「這頁有問題」之類時用 `context` 找位置。
 - 参考資料：使用者上傳或你以 `reference-add`（path 可給 workspace 相對路徑，host 會解析）新增；綁定用 `course-update` 的 `referenceSet`。建立內容時引用參考資料的結論，必要時把關鍵段摘进說明頁（参考資料本身不渲染給使用者看內文，UI 只显示中繼資料）。
 
 ## 驗證與 pitfalls

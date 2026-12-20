@@ -903,6 +903,7 @@ body[data-ds-dark-theme] .dshln-app {
         if (contextInfo !== undefined && contextInfo !== null) {
           lines.push(`【學習提問】課程《${contextInfo.courseTitle}》→ 章節《${contextInfo.chapterTitle}》→ 關卡《${contextInfo.levelTitle}》→ 頁面《${contextInfo.pageTitle}》`);
           lines.push(`（courseId=${contextInfo.courseId} levelId=${contextInfo.levelId ?? ''} pageId=${contextInfo.pageId ?? ''}）`);
+          lines.push(`指引：先調用 learning 工具的 page-get（pageId=${contextInfo.pageId}）讀取該頁完整內容（題幹、選項、提示、詳解、既有作答記錄），必要時再用 state／context 補背景；讀完之後才在下面回答使用者的問題，不要憑印象作答。`);
           lines.push('');
         }
         lines.push(questionText);
