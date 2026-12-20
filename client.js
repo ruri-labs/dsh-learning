@@ -92,6 +92,8 @@ window.__ModuleLoader__.load({
       'q.submit': 'Submit',
       'q.retry': 'Try again',
       'q.clear': 'Clear answer',
+      'q.optionListN': 'Option {list}',
+      'q.optionListSep': ', ',
       'q.hint': 'Show hint',
       'q.hideHint': 'Hide hint',
       'q.correct': 'Correct!',
@@ -154,14 +156,14 @@ window.__ModuleLoader__.load({
       'page.loadError': '無法載入學習資料。',
       'page.retry': '重試',
       'course.none': '還沒有課程',
-      'course.noneHint': '建立第一個課程，或請 AI 助手幫你規劃一個。',
+      'course.noneHint': '建立第一個課程，或請AI 助手幫你規劃一個。',
       'course.noChapters': '這個課程還沒有章節與關卡，可以先規劃課程。',
       'course.planCourse': '規劃課程',
       'course.create': '建立課程',
       'course.createTitle': '新課程',
       'course.fieldTitle': '課程名稱',
       'course.fieldDesc': '說明（選填）',
-      'course.askPlanCourse': '同時請 AI 助手規劃課程',
+      'course.askPlanCourse': '同時請AI 助手規劃課程',
       'course.menu': '課程',
       'course.references': '參考資料館',
       'course.profile': '學習者說明',
@@ -185,22 +187,24 @@ window.__ModuleLoader__.load({
       'level.pagesCount': '{n} 頁',
       'level.pageOf': '第 {i}/{n} 頁',
       'level.pending': '內容生成中',
-      'level.pendingHint': '這個關卡還沒有內容。可以請 AI 助手現在生成。',
-      'level.generate': '請 AI 助手生成此關卡',
+      'level.pendingHint': '這個關卡還沒有內容。可以請AI 助手現在生成。',
+      'level.generate': '請AI 助手生成此關卡',
       'level.noPages': '這個關卡還沒有頁面。',
-      'level.ask': '問 AI 助手',
+      'level.ask': '問AI 助手',
       'level.prev': '上一頁',
       'level.next': '下一頁',
       'level.exit': '返回路徑',
       'q.submit': '送出答案',
       'q.retry': '重試',
       'q.clear': '清除答案',
+      'q.optionListN': '選項 {list}',
+      'q.optionListSep': '、',
       'q.hint': '顯示提示',
       'q.hideHint': '收合提示',
       'q.correct': '答對了！',
       'q.wrong': '再試試看',
       'q.reveal': '已揭曉解析',
-      'q.pendingAgent': '已送出，等 AI 助手判定…',
+      'q.pendingAgent': '已送出，等AI 助手判定…',
       'q.editAnswer': '修改答案',
       'q.inputPlaceholder': '輸入你的答案…',
       'q.shuffled': '選項順序已打亂',
@@ -399,6 +403,11 @@ body[data-ds-dark-theme] .dshln-app {
 .dshln-mark-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--dsw-alias-label-primary); }
 .dshln-option-text { flex: 1 1 auto; min-width: 0; }
 .dshln-option-text .dshln-md { font-size: inherit; }
+.dshln-opt-expl-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px dashed color-mix(in srgb, currentColor 30%, transparent); }
+.dshln-opt-expl-head { font-size: 12.5px; font-weight: 600; margin-bottom: 2px; display: flex; align-items: baseline; gap: 6px; }
+.dshln-opt-expl-head .dshln-md { font-size: inherit; }
+.dshln-opt-expl-num { flex: none; color: var(--dsw-alias-label-secondary); font-weight: 600; font-size: 11.5px; }
+.dshln-option-num { flex: none; min-width: 12px; text-align: right; font-size: 11px; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
 .dshln-q-input { box-sizing: border-box; width: 100%; padding: 10px 12px; border: 2px solid var(--dsw-alias-border-l1); border-radius: 12px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13.5px; outline: none; resize: vertical; min-height: 44px; }
 .dshln-q-input:focus { border-color: var(--dsw-alias-border-l2); }
 .dshln-q-accept { font-size: 11.5px; color: var(--dsw-alias-label-secondary); }
@@ -1366,6 +1375,20 @@ body[data-ds-dark-theme] .dshln-app {
 
       const canSubmit = meta.type === 'input' ? draft.text.trim() !== '' : draft.selected.length > 0;
 
+      // Stable per-option number (authoring order), immune to shuffle; used on the option row
+      // and as the label of each grouped option explanation so wrong reasons can be listed by number.
+      const labelById = new Map(question.options.map((option, index) => [option.id, index + 1]));
+      const optionExplanations = (question.optionExplanations ?? []).filter((entry) => entry.html !== undefined);
+      const optionListLabel = (ids) => fill(t('q.optionListN'), {
+        list: ids.map((id) => String(labelById.get(id) ?? '?')).join(t('q.optionListSep')),
+      });
+      const optionExplanationsNode = optionExplanations.length === 0 ? null
+        : h('div', { className: 'dshln-opt-expl-list' },
+          optionExplanations.map((entry, index) => h('div', { key: `${index}-${entry.ids.join('-')}`, className: 'dshln-opt-expl' },
+            h('div', { className: 'dshln-opt-expl-head' },
+              h('span', { className: 'dshln-opt-expl-num' }, optionListLabel(entry.ids))),
+            h(MarkdownHtml, { html: entry.html }))));
+
       return h('div', { className: 'dshln-question' },
         h('div', { className: 'dshln-q-prompt' }, h(MarkdownHtml, { html: question.promptHtml })),
         meta.type !== 'input'
@@ -1384,6 +1407,7 @@ body[data-ds-dark-theme] .dshln-app {
                 disabled: locked || phase === 'reveal',
                 onClick: () => toggleOption(option.id),
               },
+              h('span', { className: 'dshln-option-num', 'aria-hidden': 'true' }, String(labelById.get(option.id) ?? 0)),
               h('span', { className: meta.type === 'single' ? 'dshln-option-mark round' : 'dshln-option-mark' },
                 showCorrect || showWrong ? h(IconCheck, { size: 12 })
                   : selected && phase === 'idle'
@@ -1419,7 +1443,8 @@ body[data-ds-dark-theme] .dshln-app {
         phase === 'correct'
           ? h('div', { className: 'dshln-feedback ok' },
             h('span', { className: 'dshln-feedback-title' }, h(IconCheck, { size: 14 }), t('q.correct')),
-            question.explanationHtml !== undefined ? h(MarkdownHtml, { html: question.explanationHtml }) : null)
+            question.explanationHtml !== undefined ? h(MarkdownHtml, { html: question.explanationHtml }) : null,
+            optionExplanationsNode)
           : null,
         phase === 'wrong'
           ? h('div', { className: 'dshln-feedback err' },
@@ -1429,6 +1454,7 @@ body[data-ds-dark-theme] .dshln-app {
           ? h('div', { className: 'dshln-feedback reveal' },
             h('span', { className: 'dshln-feedback-title' }, t('q.reveal')),
             question.explanationHtml !== undefined ? h(MarkdownHtml, { html: question.explanationHtml }) : null,
+            optionExplanationsNode,
             meta.type === 'input' ? h('span', { className: 'dshln-hint-text' }, t('q.retry')) : null)
           : null,
         phase === 'pending-agent'

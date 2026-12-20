@@ -84,10 +84,12 @@ const LevelZ = Z.object({
 	updatedAt: Z.number(),
 });
 const OptionZ = Z.object({ id: Z.string(), text: Z.string(), correct: Z.boolean() });
+const OptionExplanationZ = Z.object({ optionIds: Z.array(Z.string()), explanation: Z.string() });
 const QuestionZ = Z.object({
 	type: Z.enum(["single", "multi", "input"]),
 	prompt: Z.string(),
 	options: Z.array(OptionZ),
+	optionExplanations: Z.array(OptionExplanationZ).optional(),
 	shuffle: Z.boolean(),
 	multiline: Z.boolean(),
 	grading: Z.enum(["regex", "agent"]),
@@ -327,8 +329,26 @@ function validateQuestion(raw) {
 	}
 	if (correctCount === 0) throw new Error(`${type} 題至少需要一個正確選項`);
 	if (type === "single" && correctCount > 1) throw new Error("單選題只能有一個正確選項");
+	const optionExplanations = [];
+	if (raw.optionExplanations !== undefined && raw.optionExplanations !== null) {
+		if (!Array.isArray(raw.optionExplanations)) throw new Error("question.optionExplanations 必須是數組");
+		for (const entry of raw.optionExplanations) {
+			const ids = [];
+			for (const rawId of Array.isArray(entry?.optionIds) ? entry.optionIds : []) {
+				const id = String(rawId ?? "").trim();
+				if (id === "" || !seen.has(id) || ids.includes(id)) continue;
+				ids.push(id);
+			}
+			if (ids.length === 0) throw new Error("question.optionExplanations 每條需指定至少一個有效的選項 id");
+			const text = cleanText(entry?.explanation, MAX_EXPLANATION);
+			if (!text) throw new Error("question.optionExplanations 的 explanation 不可為空");
+			optionExplanations.push({ optionIds: ids, explanation: text });
+			if (optionExplanations.length >= 8) break;
+		}
+	}
 	return {
 		type, prompt, options,
+		...(optionExplanations.length > 0 ? { optionExplanations } : {}),
 		shuffle: raw.shuffle === true,
 		multiline: false,
 		grading: "regex",
@@ -1415,6 +1435,7 @@ function apply(ctx) {
 					promptText: question.prompt,
 					promptHtml: renderMarkdown(question.prompt),
 					options: question.options.map((option) => ({ id: option.id, text: option.text, html: renderMarkdown(option.text) })),
+					optionExplanations: (question.optionExplanations ?? []).map((entry) => ({ ids: entry.optionIds, html: renderMarkdown(entry.explanation) })),
 					hintHtml: question.hint === "" ? undefined : renderMarkdown(question.hint),
 					explanationHtml: question.explanation === "" ? undefined : renderMarkdown(question.explanation),
 					key: question.type === "input"
