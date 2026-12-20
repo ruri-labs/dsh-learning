@@ -1,6 +1,6 @@
 ---
 name: dsh-learning
-description: "Build and operate courses with the dsh-learning plugin: plan a course by first asking the user about level, goals, and materials, then create the outline and generate learn/quiz/review levels with Markdown+LaTeX explain pages and single/multi/input question pages; manage reference materials and the learner profile, read wrong-answer analytics, and adjust courses on request. Use when asked to 建立課程、規劃課程、生成學習內容、出題、組測驗、複習、錯題、學習分析、調整課程難度, or when the user asks a question about a learning page while the Learning panel or right-sidebar tab is open."
+description: "Build and operate courses with the dsh-learning plugin: plan a course by first asking the user about level, goals, and materials, then create the outline and generate learn/quiz/review levels with Markdown+LaTeX explain pages and single/multi/input question pages; manage reference materials and the learner profile, read wrong-answer analytics, adjust courses on request; export a course as a shareable Zip package or GitHub repository (always confirming with the user whether to bundle reference materials, since some come from non-open platforms) and import course packages from others (Zip, directory, or GitHub URL). Use when asked to 建立課程、規劃課程、生成學習內容、出題、組測驗、複習、錯題、學習分析、調整課程難度、匯出課程、分享課程、發布課程到GitHub、匯入課程、下載課程一起學, or when the user asks a question about a learning page while the Learning panel or right-sidebar tab is open."
 ---
 
 # 學習（dsh-learning）· 課程建立與維護
@@ -45,6 +45,8 @@ id 欄位（`id`/`courseId`/`chapterId`/`levelId`/`pageId`/`scope`）放外層�
 - `course-add` `data:{title, description?, tags?, referenceIds?}`
 - `course-update` `data:{title?, description?, tags?, order?, referenceSet?}`（referenceSet 整體替換綁定）
 - `course-delete` `id`：級聯章節/關卡/頁面/進度/作答記錄；參考資料保留。
+- `course-export` `courseId`（外層）＋ `data:{withReferences:true|false（**必填**——先問使用者是否連教材一起匯出）, target?:'zip'|'dir', path?:目的地目錄（相對路徑解析自對話工作區）, fileName?:zip檔名, slug?:套件名}`：把課程封存成 Zip 或目錄套件（僅內容與大綱，**進度與答題紀錄不匯出**）；回傳套件路徑與統計。
+- `course-import` `data:{path:Zip 檔或課程包目錄, title?:覆蓋課程名稱}`：匯入為**全新課程**（id 全部重新生成）；包內教材一併匯入並綁定新課程。
 - `chapter-add` `data:{courseId, title, description?, order?}`；`chapter-update`/`chapter-delete` 用 `id`。
 - `level-add` `data:{chapterId, title, kind:'learn'|'quiz'|'review', summary?, tags?, estimatedMinutes?, order?}`
 - `level-update` `data:{title?, kind?, summary?, tags?, estimatedMinutes?, order?}`；`level-delete` `id`。
@@ -106,6 +108,35 @@ id 欄位（`id`/`courseId`/`chapterId`/`levelId`/`pageId`/`scope`）放外層�
 - 使用者要求「調整難度/加緊/改為簡短」→ `level-update`（summary/kind）＋ `page-update` 改內容；不要刪除重來，保留作答記錄。
 - 使用者在學習頁按「問AI 助手」→ prompt 自带【學習提問】與 courseId/levelId/pageId，**並明示要求先 `page-get` 讀該頁內容再回答**——照做，不要憑印象答；使用者只說「這頁有問題」之類時用 `context` 找位置。
 - 参考資料：使用者上傳或你以 `reference-add`（path 可給 workspace 相對路徑，host 會解析）新增；綁定用 `course-update` 的 `referenceSet`。建立內容時引用參考資料的結論，必要時把關鍵段摘进說明頁（参考資料本身不渲染給使用者看內文，UI 只显示中繼資料）。
+- 課程可封存成 `dsh-course` 套件（Zip 或目錄）分享：`course-export` 只含內容與大綱，**進度與答題紀錄永不隨包**；`course-import` 從 Zip／目錄／clone 下來的 GitHub repo 匯入成全新課程。見下方「課程匯出與分享」與「課程匯入」。
+
+## 課程匯出與分享（Zip／GitHub）
+
+触发：使用者說「匯出這個課程」「把課程分享給別人」「發布到 GitHub」「打包成 zip」，或按學習頁課程選單的「匯出課程」（會開新對話送請求）。
+
+**鐵律：匯出前必須先詢問使用者是否要連教材（參考資料）一起匯出。**有些教材可能來自非開源平台（購買的課本、授權 PDF、掃描檔），未授權重新散布可能涉及授權問題——host 強制這個決定：`withReferences` 未明確給值時 `course-export` 會拒絕執行，不要替使用者預設。
+
+1. **一次問清**（對話中提問，不要問卷感）：
+   - 是否連教材：先列出課程綁定的參考資料（課程 `referenceIds` → `reference-get` 看類型與來源），並提醒：來自非開源平台的教材建議排除，或改用 Zip 點對點／私有 repo 分享。
+   - 輸出形式：Zip 封存（直接檔案傳輸）或套件目錄（要建 GitHub repo 時用）。
+   - 位置：Zip 存放路徑（預設對話工作區）；GitHub 則問 repo 名稱與 public/private。
+2. **匯出**：`course-export`（courseId 外層，data 帶 `withReferences`、`target`、`path?`）。套件只有內容與大綱（`course.json` ＋ `README.md` ＋ 選填 `references/`），進度與答題紀錄不會進去——收到者從零開始學。
+3. **Zip**：把套件路徑回報使用者；需要下載入口時用檔案下載插件或 present 檔。
+4. **GitHub repo**：
+   - push 前**先讀過生成的 `README.md` 與 `references/references.json`**，確認沒有個資或不該公開的內容（參考資料的 note 可能含使用者私註；必要時請使用者刪修）。
+   - 套件目錄裡 `git init` ＋ commit；`gh` CLI 可用且已登入時 `gh repo create <name> --public|--private --source . --push`；否則請使用者先在 GitHub 建空 repo，並提供要執行的指令或等使用者明示。
+   - 紅線：不碰、不出示、不寫入任何 GitHub token；遵守 GitHub ToS 與 rate limit，不 spam、不刷請求。
+5. 回報結果：路徑或 repo URL、章節/關卡/頁面統計、警告（如某教材檔無法讀取）。
+
+## 課程匯入
+
+触发：使用者說「匯入這個課程」「下載 GitHub 上的課程一起學」「開這個課程包」，或按學習頁課程選單的「匯入課程」。
+
+1. **確認來源**：Zip 檔路徑、套件目錄路徑、或 GitHub repo URL。
+2. **GitHub URL**：先 `git clone --depth 1 <url>` 到對話工作區（公開 repo 也可下載 zipball）；找到 `course.json`（通常在 repo 根目錄，不在時找子目錄）。
+3. `course-import` `data:{path}`（絕對路徑；相對路徑會解析自對話工作區）→ 建立**全新課程**（id 全部重新生成），包內教材一併匯入並綁定新課程；不動任何現有課程。
+4. 驗證失敗時把錯誤原樣回報（course.json 格式／版本、題目規格、參考資料路徑等）；有警告（教材檔缺席、attachments 不可用等）要轉知使用者。
+5. 匯入完成後告知使用者：新課程進度從零開始，可直接開學或請你先帶覽大綱。
 
 ## 驗證與 pitfalls
 
@@ -116,4 +147,6 @@ id 欄位（`id`/`courseId`/`chapterId`/`levelId`/`pageId`/`scope`）放外層�
 - 自動完成：關卡內所有題目頁至少對过一次 → completedBy='auto'；手动標記（'manual'）優先且自動完成不覆蓋。取消手动後，下次作答仍可能觸發自動完成。
 - 同一頁多次作答：每次送出都記錄 attempt；錯題本看「最新一次是否為錯」。
 - **對話工作區**：插件可指定一個工作區（`workspace-set`，或學習頁課程選單的「對話工作區」）；規劃課程與開新對話的請求預設開在那個工作區。使用者指名工作區時先 `workspace-set` 再規劃。
+- 匯出／匯入以 `dsh-course` v1 套件為準；拿到格式或版本不符的包時，驗證錯誤會講明原因，不要手改 store 硬塞。
+- 匯入一律是新課程，**不會覆蓋或合併**現有課程；使用者想「更新現有課程」時先講清楚再動作。
 - 修改插件代碼後需 Plugins 頁 disable→enable＋重整頁面才生效（client 代碼）。

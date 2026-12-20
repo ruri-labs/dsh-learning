@@ -16,14 +16,21 @@
  *    manually marked it, wrong answers stay in the wrong-answer book until a
  *    correct attempt lands, and deleting a course/chapter/level cascades to
  *    its descendants while reference materials stay independent.
+ *  - course sharing: `course-export` seals a course (content and outline
+ *    only — never progress, visits or answer records) into a `dsh-course`
+ *    Zip or directory package, bundling reference materials only when the
+ *    agent explicitly decided to after asking the user (some materials come
+ *    from non-open platforms and redistribution may be a licensing issue);
+ *    `course-import` rebuilds a package as a brand-new course with fresh ids.
  *
  * All mutations run through one promise chain so the UI and the agent can
  * never interleave a read-modify-write on the same records.
  */
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { readFile, stat } from "node:fs/promises";
-import { extname, isAbsolute, resolve, basename } from "node:path";
+import { readFile, writeFile, stat, readdir, mkdir } from "node:fs/promises";
+import { dirname, extname, isAbsolute, resolve, basename } from "node:path";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { z as Z } from "zod";
 import { marked } from "marked";
 import katex from "katex";
@@ -46,6 +53,18 @@ const MAX_OPTIONS = 8;
 const MAX_QUESTION_ACCEPT_NOTE = 2000;
 const WRONG_REVEAL_AFTER = 2;
 const ACTIVITY_DAYS = 14;
+// Course package (`dsh-course`) limits — a package is content-only, but it can
+// carry reference files, so the caps are generous yet bounded.
+const PACKAGE_FORMAT = "dsh-course";
+const PACKAGE_VERSION = 1;
+const MAX_PACKAGE_CHAPTERS = 100;
+const MAX_PACKAGE_LEVELS = 400;
+const MAX_PACKAGE_PAGES = 4000;
+const MAX_PACKAGE_REFERENCES = 200;
+const MAX_PACKAGE_FILE = 256 * 1024 * 1024;
+const MAX_PACKAGE_UNCOMPRESSED = 512 * 1024 * 1024;
+const MAX_PACKAGE_ZIP_FILE = 600 * 1024 * 1024;
+const MAX_PACKAGE_ENTRIES = 500;
 const nodeRequire = createRequire(import.meta.url);
 
 /** Core services: the route carrier, the storage facility, the tool registry, and the session working directory (for tool file paths). */
@@ -378,6 +397,412 @@ function levelReady(level, pagesOfLevel) {
 }
 //#endregion
 
+//#region course package (dsh-course zip/directory)
+/** Filesystem-safe slug for a course title; CJK letters and digits survive. */
+function courseSlug(title) {
+	const slug = String(title ?? "").normalize("NFKC").replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "").slice(0, 60);
+	return slug === "" ? "course" : slug;
+}
+
+/** Basename-only, control-character-free file name for package entries. */
+function safeFileName(name) {
+	const base = basename(String(name ?? "").replace(/\\/g, "/"));
+	const cleaned = base.replace(/[\u0000-\u001f<>:"|?*]/g, "_").replace(/^\.+/, "").slice(0, 120);
+	return cleaned === "" ? "file" : cleaned;
+}
+
+function formatBytes(bytes) {
+	const value = Number(bytes) || 0;
+	if (value < 1024) return `${value} B`;
+	if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+	if (value < 1024 * 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`;
+	return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+const CRC_TABLE = (() => {
+	const table = new Uint32Array(256);
+	for (let index = 0; index < 256; index += 1) {
+		let value = index;
+		for (let round = 0; round < 8; round += 1) value = (value & 1) === 1 ? (0xedb88320 ^ (value >>> 1)) : (value >>> 1);
+		table[index] = value >>> 0;
+	}
+	return table;
+})();
+
+function crc32(bytes) {
+	let value = 0xffffffff;
+	for (let index = 0; index < bytes.length; index += 1) value = CRC_TABLE[(value ^ bytes[index]) & 0xff] ^ (value >>> 8);
+	return (value ^ 0xffffffff) >>> 0;
+}
+
+function dosDateTime(ms) {
+	const date = new Date(Number.isFinite(Number(ms)) ? Number(ms) : now());
+	const year = Math.max(1980, date.getFullYear());
+	const time = ((date.getHours() & 0x1f) << 11) | ((date.getMinutes() & 0x3f) << 5) | (Math.floor(date.getSeconds() / 2) & 0x1f);
+	const day = (((year - 1980) & 0x7f) << 9) | (((date.getMonth() + 1) & 0x0f) << 5) | (date.getDate() & 0x1f);
+	return { time, day };
+}
+
+function toBuffer(data) {
+	if (Buffer.isBuffer(data)) return data;
+	if (data instanceof Uint8Array) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+	return Buffer.from(String(data ?? ""), "utf8");
+}
+
+/** Build a ZIP archive (deflate or store, UTF-8 names) from `{ name, data }` entries — node:zlib only, no third-party packages. */
+function zipCreate(files) {
+	const { time, day } = dosDateTime(now());
+	const localChunks = [];
+	const centralChunks = [];
+	let offset = 0;
+	for (const file of files) {
+		const name = Buffer.from(String(file.name ?? ""), "utf8");
+		if (name.length === 0) throw new Error("Zip 條目名稱不可為空");
+		const data = toBuffer(file.data);
+		const deflated = deflateRawSync(data, { level: 9 });
+		const useDeflate = deflated.length < data.length;
+		const payload = useDeflate ? deflated : data;
+		const method = useDeflate ? 8 : 0;
+		const crc = crc32(data);
+		const local = Buffer.alloc(30);
+		local.writeUInt32LE(0x04034b50, 0);
+		local.writeUInt16LE(20, 4);
+		local.writeUInt16LE(0x0800, 6); // UTF-8 file names
+		local.writeUInt16LE(method, 8);
+		local.writeUInt16LE(time, 10);
+		local.writeUInt16LE(day, 12);
+		local.writeUInt32LE(crc, 14);
+		local.writeUInt32LE(payload.length, 18);
+		local.writeUInt32LE(data.length, 22);
+		local.writeUInt16LE(name.length, 26);
+		local.writeUInt16LE(0, 28);
+		localChunks.push(local, name, payload);
+		const central = Buffer.alloc(46);
+		central.writeUInt32LE(0x02014b50, 0);
+		central.writeUInt16LE(20, 4);
+		central.writeUInt16LE(20, 6);
+		central.writeUInt16LE(0x0800, 8);
+		central.writeUInt16LE(method, 10);
+		central.writeUInt16LE(time, 12);
+		central.writeUInt16LE(day, 14);
+		central.writeUInt32LE(crc, 16);
+		central.writeUInt32LE(payload.length, 20);
+		central.writeUInt32LE(data.length, 24);
+		central.writeUInt16LE(name.length, 28);
+		central.writeUInt32LE(offset, 42);
+		centralChunks.push(central, name);
+		offset += local.length + name.length + payload.length;
+	}
+	const centralDirectory = Buffer.concat(centralChunks);
+	const eocd = Buffer.alloc(22);
+	eocd.writeUInt32LE(0x06054b50, 0);
+	eocd.writeUInt16LE(files.length, 8);
+	eocd.writeUInt16LE(files.length, 10);
+	eocd.writeUInt32LE(centralDirectory.length, 12);
+	eocd.writeUInt32LE(offset, 16);
+	return Buffer.concat([...localChunks, centralDirectory, eocd]);
+}
+
+/** Parse a ZIP archive into `{ name, data }` entries; rejects zip-slip names, data descriptors, zip64 and oversized packages. */
+function zipParse(buffer, options) {
+	const maxBytes = Number(options?.maxBytes ?? MAX_PACKAGE_UNCOMPRESSED);
+	const maxEntries = Number(options?.maxEntries ?? MAX_PACKAGE_ENTRIES);
+	const bytes = Buffer.isBuffer(buffer) ? buffer : toBuffer(buffer);
+	let eocd = -1;
+	const scanStart = Math.max(0, bytes.length - 22 - 0xffff);
+	for (let index = bytes.length - 22; index >= scanStart; index -= 1) {
+		if (bytes.readUInt32LE(index) === 0x06054b50) { eocd = index; break; }
+	}
+	if (eocd < 0) throw new Error("Zip 解析失敗：找不到中央目錄結束記錄");
+	if (bytes.readUInt16LE(eocd + 4) !== 0 || bytes.readUInt16LE(eocd + 6) !== 0) throw new Error("Zip 解析失敗：不支援多磁碟壓縮檔");
+	const total = bytes.readUInt16LE(eocd + 10);
+	if (total === 0xffff || bytes.readUInt32LE(eocd + 12) === 0xffffffff || bytes.readUInt32LE(eocd + 16) === 0xffffffff) throw new Error("Zip 解析失敗：不支援 zip64 壓縮檔");
+	if (total > maxEntries) throw new Error(`Zip 解析失敗：條目過多（上限 ${maxEntries}）`);
+	let cursor = bytes.readUInt32LE(eocd + 16);
+	const entries = [];
+	let uncompressedTotal = 0;
+	for (let index = 0; index < total; index += 1) {
+		if (cursor + 46 > bytes.length || bytes.readUInt32LE(cursor) !== 0x02014b50) throw new Error("Zip 解析失敗：中央目錄損壞");
+		const flags = bytes.readUInt16LE(cursor + 8);
+		const method = bytes.readUInt16LE(cursor + 10);
+		const crc = bytes.readUInt32LE(cursor + 16);
+		const compressedSize = bytes.readUInt32LE(cursor + 20);
+		const uncompressedSize = bytes.readUInt32LE(cursor + 24);
+		const nameLength = bytes.readUInt16LE(cursor + 28);
+		const extraLength = bytes.readUInt16LE(cursor + 30);
+		const commentLength = bytes.readUInt16LE(cursor + 32);
+		const localOffset = bytes.readUInt32LE(cursor + 42);
+		const name = bytes.toString("utf8", cursor + 46, cursor + 46 + nameLength);
+		cursor += 46 + nameLength + extraLength + commentLength;
+		if (flags & 0x0008) throw new Error(`Zip 條目 ${name || "(未命名)"}：不支援 data descriptor`);
+		if (name === "" || name.startsWith("/") || /^[a-zA-Z]:/.test(name) || /[\u0000-\u001f]/.test(name) || name.split("/").some((segment) => segment === "..")) {
+			throw new Error(`Zip 條目名稱不安全：${name.slice(0, 80) || "(未命名)"}`);
+		}
+		if (name.endsWith("/")) continue; // directory entry
+		if (localOffset + 30 > bytes.length || bytes.readUInt32LE(localOffset) !== 0x04034b50) throw new Error(`Zip 條目 ${name}：本地檔頭損壞`);
+		const localNameLength = bytes.readUInt16LE(localOffset + 26);
+		const localExtraLength = bytes.readUInt16LE(localOffset + 28);
+		const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+		if (dataStart + compressedSize > bytes.length) throw new Error(`Zip 條目 ${name}：資料超出範圍`);
+		const raw = bytes.subarray(dataStart, dataStart + compressedSize);
+		let data;
+		if (method === 0) data = Buffer.from(raw);
+		else if (method === 8) {
+			try { data = Buffer.from(inflateRawSync(raw)); } catch { throw new Error(`Zip 條目 ${name}：解壓失敗`); }
+		} else throw new Error(`Zip 條目 ${name}：不支援的壓縮方法 ${method}`);
+		if (data.length !== uncompressedSize) throw new Error(`Zip 條目 ${name}：大小不符`);
+		if (crc32(data) !== crc) throw new Error(`Zip 條目 ${name}：CRC 校驗失敗`);
+		uncompressedTotal += data.length;
+		if (uncompressedTotal > maxBytes) throw new Error(`Zip 解壓後總大小超過上限（${formatBytes(maxBytes)}）`);
+		entries.push({ name, data });
+	}
+	return entries;
+}
+
+function normalizeOrder(value, index) {
+	const order = Number(value);
+	return Number.isFinite(order) ? order : (index + 1) * 10;
+}
+
+/**
+ * Build the `dsh-course` package files from raw store rows. Pure: reference
+ * file bytes arrive through `options.referenceFiles` (Map refId → {name,data}
+ * or null when unreadable). Content only — progress, visits and attempts are
+ * not part of the input and can never leak into the package.
+ */
+function buildCoursePackage(course, rows, options) {
+	const withReferences = options?.withReferences === true;
+	const exportedAt = Number.isFinite(Number(options?.exportedAt)) ? Number(options.exportedAt) : now();
+	const referenceFiles = options?.referenceFiles instanceof Map ? options.referenceFiles : new Map();
+	const warnings = [];
+	const chapters = rows.chapters.map((chapter) => {
+		const levels = rows.levels
+			.filter((level) => level.chapterId === chapter.id)
+			.sort((a, b) => a.order - b.order || a.createdAt - b.createdAt)
+			.map((level) => {
+				const pages = rows.pages
+					.filter((page) => page.levelId === level.id)
+					.sort((a, b) => a.order - b.order || a.createdAt - b.createdAt)
+					.map((page) => {
+						const base = { title: page.title, kind: page.kind, tags: page.tags ?? [], order: page.order };
+						if (page.kind === "question") {
+							if (page.question === undefined) {
+								warnings.push(`頁面「${page.title}」沒有題目內容，以佔位頁匯出`);
+								return base;
+							}
+							return { ...base, question: page.question };
+						}
+						if ((page.explain?.markdown ?? "").trim() === "") {
+							warnings.push(`頁面「${page.title}」沒有說明內容，以佔位頁匯出`);
+							return base;
+						}
+						return { ...base, explain: { markdown: page.explain.markdown } };
+					});
+				return { title: level.title, kind: level.kind, summary: level.summary, tags: level.tags, estimatedMinutes: level.estimatedMinutes, order: level.order, pages };
+			});
+		return { title: chapter.title, description: chapter.description, order: chapter.order, levels };
+	});
+	const stats = {
+		chapters: chapters.length,
+		levels: rows.levels.length,
+		pages: rows.pages.length,
+		questions: rows.pages.filter((page) => page.kind === "question").length,
+		references: 0,
+	};
+	const manifest = {
+		format: PACKAGE_FORMAT,
+		version: PACKAGE_VERSION,
+		exportedAt,
+		includesReferences: withReferences,
+		course: { title: course.title, description: course.description, tags: course.tags, chapters },
+	};
+	const files = [{ name: "course.json", data: Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8") }];
+	let refEntries = [];
+	if (withReferences) {
+		refEntries = rows.references.map((ref, index) => {
+			const base = { title: ref.title, kind: ref.kind, note: ref.note, tags: ref.tags };
+			if (ref.kind === "text") return { ...base, text: ref.text };
+			if (ref.kind === "link") return { ...base, url: ref.url };
+			const fileEntry = referenceFiles.get(ref.id);
+			if (fileEntry === undefined || fileEntry === null) {
+				return { ...base, available: false, reason: "來源端無法讀取檔案內容，僅匯出中繼資料" };
+			}
+			const fileName = `files/${index}-${safeFileName(fileEntry.name)}`;
+			files.push({ name: `references/${fileName}`, data: fileEntry.data });
+			return { ...base, file: fileName, sizeBytes: fileEntry.data.length, mime: mimeFromExt(extname(fileEntry.name)), available: true };
+		});
+		stats.references = refEntries.filter((entry) => entry.available !== false).length;
+		files.push({ name: "references/references.json", data: Buffer.from(`${JSON.stringify({ references: refEntries }, null, 2)}\n`, "utf8") });
+	}
+	files.push({ name: "README.md", data: Buffer.from(renderPackageReadme(manifest, stats, refEntries, warnings), "utf8") });
+	return { manifest, files, stats, warnings };
+}
+
+function renderPackageReadme(manifest, stats, refEntries, warnings) {
+	const course = manifest.course;
+	const kindCounts = { learn: 0, quiz: 0, review: 0 };
+	for (const chapter of course.chapters) {
+		for (const level of chapter.levels) kindCounts[level.kind] = (kindCounts[level.kind] ?? 0) + 1;
+	}
+	const lines = [];
+	lines.push(`# ${course.title}`, "");
+	if (course.description !== "") lines.push(course.description, "");
+	lines.push(
+		"> 本課程包由 DSH「學習」插件（[dsh-learning](https://github.com/ruri-labs/dsh-learning)）的 `course-export` 匯出。",
+		"> 僅含課程內容與大綱——**學習進度與答題紀錄不包含在內**；匯入後從零開始學。",
+		"",
+	);
+	lines.push("## 內容概覽", "");
+	lines.push(`- 章節 ${stats.chapters} ・ 關卡 ${stats.levels}（學習 ${kindCounts.learn}／測驗 ${kindCounts.quiz}／複習 ${kindCounts.review}）・ 頁面 ${stats.pages}（題目 ${stats.questions}）`);
+	if (course.tags.length > 0) lines.push(`- 標籤：${course.tags.join("、")}`);
+	lines.push("");
+	lines.push("## 如何匯入", "");
+	lines.push(
+		"1. 安裝 DSH 學習插件 `dsh-learning`：`dsh plugin --profile <profile> add <插件目錄>`，或在 DSH 的插件頁新增本地目錄。",
+		"2. 在 DSH 對話中對代理說「匯入這個課程包」，並給出本目錄或 Zip 的路徑（或本儲存庫的 GitHub 網址）。",
+		"3. 或直接呼叫 learning 工具：`action: \"course-import\", data: { \"path\": \"<課程包路徑>\" }`。",
+		"",
+		"匯入會建立**全新課程**（所有 id 重新生成），不影響任何現有課程與進度。",
+		"",
+	);
+	lines.push("## 教材與授權", "");
+	if (manifest.includesReferences) {
+		const included = refEntries.filter((entry) => entry.available !== false);
+		const missing = refEntries.filter((entry) => entry.available === false);
+		if (included.length > 0) {
+			lines.push(`本包含 ${included.length} 份參考資料（中繼資料見 \`references/references.json\`）：`, "");
+			for (const entry of included) {
+				const detail = entry.kind === "file" ? `檔案 \`${entry.file}\`` : entry.kind === "link" ? `連結 ${entry.url}` : "文字";
+				const note = entry.note === "" ? "" : `——${entry.note}`;
+				lines.push(`- **${entry.title}**（${detail}）${note}`);
+			}
+			lines.push("");
+		}
+		if (missing.length > 0) {
+			lines.push(`另有 ${missing.length} 份參考資料因來源端無法讀取檔案內容，僅含中繼資料：${missing.map((entry) => entry.title).join("、")}。`, "");
+		}
+		lines.push(
+			"> ⚠️ **授權注意**：上述教材由匯出者隨包附上。使用前、或再散布前，請自行確認有權重新散布——",
+			"> 部分教材可能來自非開源平台（購買的課本、授權 PDF、掃描檔等），未授權散布可能涉及授權風險；有疑問時請循正式來源另行取得。",
+			"",
+		);
+	} else {
+		lines.push("本包**未含**任何參考資料。課程內容若引用外部教材（課本、講義等），請自行另行取得。", "");
+	}
+	if (warnings.length > 0) {
+		lines.push("## 匯出警告", "");
+		for (const warning of warnings) lines.push(`- ${warning}`);
+		lines.push("");
+	}
+	lines.push("---", "", `匯出於 ${new Date(manifest.exportedAt).toISOString()} ・ 封裝格式 \`dsh-course\` v${PACKAGE_VERSION}`, "");
+	return lines.join("\n");
+}
+
+/** Validate a parsed `course.json` manifest and normalize it for import. Content pages go through the same validators the agent tools use. */
+function validateCourseManifest(raw) {
+	if (raw === null || typeof raw !== "object") throw new Error("course.json 不是有效對象");
+	if (raw.format !== PACKAGE_FORMAT) throw new Error(`不支援的課程包格式：${String(raw.format ?? "(缺少)")}（需要 "${PACKAGE_FORMAT}"）`);
+	if (raw.version !== PACKAGE_VERSION) throw new Error(`不支援的課程包版本：${String(raw.version ?? "(缺少)")}（需要 ${PACKAGE_VERSION}）`);
+	const course = raw.course;
+	if (course === null || typeof course !== "object") throw new Error("course.json 缺少 course 對象");
+	const title = requireText(course.title, "課程名稱", MAX_TITLE);
+	const description = cleanText(course.description, MAX_DESCRIPTION) ?? "";
+	const tags = normalizeTags(course.tags);
+	const rawChapters = course.chapters === undefined ? [] : course.chapters;
+	if (!Array.isArray(rawChapters)) throw new Error("course.chapters 必須是數組");
+	if (rawChapters.length > MAX_PACKAGE_CHAPTERS) throw new Error(`章節過多（上限 ${MAX_PACKAGE_CHAPTERS}）`);
+	let levelCount = 0;
+	let pageCount = 0;
+	const chapters = rawChapters.map((rawChapter, chapterIndex) => {
+		if (rawChapter === null || typeof rawChapter !== "object") throw new Error(`第 ${chapterIndex + 1} 章不是對象`);
+		const chapterTitle = requireText(rawChapter.title, `第 ${chapterIndex + 1} 章名稱`, MAX_NAME);
+		const chapterDescription = cleanText(rawChapter.description, MAX_DESCRIPTION) ?? "";
+		const rawLevels = rawChapter.levels === undefined ? [] : rawChapter.levels;
+		if (!Array.isArray(rawLevels)) throw new Error(`章節「${chapterTitle}」的 levels 必須是數組`);
+		const levels = rawLevels.map((rawLevel, levelIndex) => {
+			if (rawLevel === null || typeof rawLevel !== "object") throw new Error(`章節「${chapterTitle}」第 ${levelIndex + 1} 關不是對象`);
+			levelCount += 1;
+			if (levelCount > MAX_PACKAGE_LEVELS) throw new Error(`關卡過多（上限 ${MAX_PACKAGE_LEVELS}）`);
+			const levelTitle = requireText(rawLevel.title, `章節「${chapterTitle}」第 ${levelIndex + 1} 關名稱`, MAX_NAME);
+			const kind = ["learn", "quiz", "review"].includes(rawLevel.kind) ? rawLevel.kind : "learn";
+			const summary = cleanText(rawLevel.summary, MAX_DESCRIPTION) ?? "";
+			const levelTags = normalizeTags(rawLevel.tags);
+			let estimatedMinutes = null;
+			if (rawLevel.estimatedMinutes !== undefined && rawLevel.estimatedMinutes !== null) {
+				const minutes = Math.trunc(Number(rawLevel.estimatedMinutes));
+				if (Number.isFinite(minutes) && minutes >= 1 && minutes <= 600) estimatedMinutes = minutes;
+			}
+			const rawPages = rawLevel.pages === undefined ? [] : rawLevel.pages;
+			if (!Array.isArray(rawPages)) throw new Error(`關卡「${levelTitle}」的 pages 必須是數組`);
+			const pages = rawPages.map((rawPage, pageIndex) => {
+				pageCount += 1;
+				if (pageCount > MAX_PACKAGE_PAGES) throw new Error(`頁面過多（上限 ${MAX_PACKAGE_PAGES}）`);
+				if (rawPage === null || typeof rawPage !== "object") throw new Error(`關卡「${levelTitle}」第 ${pageIndex + 1} 頁不是對象`);
+				const pageTitle = requireText(rawPage.title, `關卡「${levelTitle}」第 ${pageIndex + 1} 頁名稱`, MAX_NAME);
+				const pageTags = normalizeTags(rawPage.tags);
+				const pageOrder = normalizeOrder(rawPage.order, pageIndex);
+				const declaredKind = rawPage.kind === "question" ? "question" : "explain";
+				const where = `章節「${chapterTitle}」／關卡「${levelTitle}」／頁面「${pageTitle}」`;
+				if (rawPage.question !== undefined && rawPage.question !== null) {
+					try { return { title: pageTitle, kind: "question", tags: pageTags, order: pageOrder, question: validateQuestion(rawPage.question) }; }
+					catch (error) { throw new Error(`${where}：${String(error?.message ?? error)}`); }
+				}
+				if (rawPage.explain !== undefined && rawPage.explain !== null) {
+					try { return { title: pageTitle, kind: "explain", tags: pageTags, order: pageOrder, explain: validateExplain(rawPage.explain) }; }
+					catch (error) { throw new Error(`${where}：${String(error?.message ?? error)}`); }
+				}
+				return { title: pageTitle, kind: declaredKind, tags: pageTags, order: pageOrder }; // 佔位頁（內容尚未生成）
+			});
+			return { title: levelTitle, kind, summary, tags: levelTags, estimatedMinutes, order: normalizeOrder(rawLevel.order, levelIndex), pages };
+		});
+		return { title: chapterTitle, description: chapterDescription, order: normalizeOrder(rawChapter.order, chapterIndex), levels };
+	});
+	return {
+		title, description, tags, chapters,
+		includesReferences: raw.includesReferences === true,
+		exportedAt: Number.isFinite(Number(raw.exportedAt)) ? Number(raw.exportedAt) : 0,
+	};
+}
+
+/** Validate a parsed `references/references.json` and normalize entries for import. */
+function validatePackageReferences(raw) {
+	if (raw === null || typeof raw !== "object" || !Array.isArray(raw.references)) throw new Error("references.json 必須是含 references 數組的對象");
+	if (raw.references.length > MAX_PACKAGE_REFERENCES) throw new Error(`參考資料過多（上限 ${MAX_PACKAGE_REFERENCES}）`);
+	return raw.references.map((entry, index) => {
+		if (entry === null || typeof entry !== "object") throw new Error(`第 ${index + 1} 份參考資料不是對象`);
+		const title = requireText(entry.title, `第 ${index + 1} 份參考資料名稱`, MAX_NAME);
+		const kind = String(entry.kind ?? "");
+		if (!["text", "link", "file"].includes(kind)) throw new Error(`參考資料「${title}」的 kind 必須是 text / link / file`);
+		const note = cleanText(entry.note, MAX_DESCRIPTION) ?? "";
+		const tags = normalizeTags(entry.tags);
+		if (kind === "text") {
+			const text = String(entry.text ?? "");
+			if (text.trim() === "") throw new Error(`參考資料「${title}」的文字內容不可為空`);
+			if (text.length > MAX_REF_TEXT) throw new Error(`參考資料「${title}」的文字內容過大`);
+			return { title, kind, text, url: "", note, tags, file: "", available: true };
+		}
+		if (kind === "link") {
+			const url = requireText(entry.url, `參考資料「${title}」連結`, 2000);
+			if (!/^https?:\/\//i.test(url)) throw new Error(`參考資料「${title}」連結必須是 http(s) 網址`);
+			return { title, kind, text: "", url, note, tags, file: "", available: true };
+		}
+		const file = cleanText(entry.file, 500) ?? "";
+		if (file === "" || file.includes("..") || file.startsWith("/") || file.split("/").some((segment) => segment === "")) {
+			throw new Error(`參考資料「${title}」的 file 欄位無效`);
+		}
+		return { title, kind, text: "", url: "", note, tags, file, available: entry.available !== false };
+	});
+}
+
+/** Read one file from a package directory; null when missing. Names are fixed constants or validated entry.file values (no `..`). */
+async function readPackageDiskFile(dir, name) {
+	try {
+		const buffer = await readFile(resolve(dir, name));
+		return new Uint8Array(buffer);
+	} catch { return null; }
+}
+//#endregion
+
 //#region apply
 function apply(ctx) {
 	const entryId = ctx.fiber?.entry?.options?.id ?? ENTRY_ID;
@@ -704,6 +1129,28 @@ function apply(ctx) {
 		for (const attempt of rowsOf(attempts).filter((entry) => entry.levelId === levelId)) await attempts.delete(attempt.id);
 		await levelProgress.delete(levelId);
 		await levels.delete(levelId);
+	}
+
+	/** Read a file-type reference's bytes for export: recorded path first, then the attachment host path. */
+	async function readReferenceFile(ref) {
+		const candidates = [];
+		if (typeof ref.path === "string" && ref.path !== "") candidates.push(ref.path);
+		if (attachments !== undefined && attachments !== null && typeof attachments.fileHostPath === "function" && typeof ref.attachment === "string" && ref.attachment !== "") {
+			try {
+				const hostPath = attachments.fileHostPath(JSON.parse(ref.attachment));
+				if (typeof hostPath === "string" && hostPath !== "") candidates.push(hostPath);
+			} catch { /* attachment ref unreadable */ }
+		}
+		for (const candidate of candidates) {
+			try {
+				const info = await stat(candidate);
+				if (!info.isFile()) continue;
+				if (info.size > MAX_PACKAGE_FILE) return { tooLarge: true, size: info.size };
+				const buffer = await readFile(candidate);
+				return { data: new Uint8Array(buffer) };
+			} catch { /* try the next candidate */ }
+		}
+		return null;
 	}
 
 	// ---------------------------------------------------------------- operations
@@ -1377,6 +1824,194 @@ function apply(ctx) {
 			});
 		},
 
+		async courseExport(input) {
+			await storeReady;
+			if (domain === null) return err(storeError || "學習存儲不可用");
+			return serial(async () => {
+				if (input?.withReferences === undefined || input?.withReferences === null) {
+					throw new Error("匯出前必須先決定是否連教材（參考資料）一起匯出：請先詢問使用者——部分教材可能來自非開源平台，重新散布可能涉及授權。取得使用者決定後，以 withReferences: true 或 false 再呼叫。");
+				}
+				const withReferences = input.withReferences === true;
+				const target = input?.target === "dir" ? "dir" : "zip";
+				const destDir = String(input?.path ?? "").trim();
+				if (destDir === "" || !isAbsolute(destDir)) throw new Error("匯出目的地 path 必須是絕對目錄路徑");
+				const courseId = String(input?.courseId ?? input?.id ?? "").trim();
+				const { courses, chapters, levels, pages, references } = tables();
+				const course = courses.get(courseId);
+				if (course === undefined) return err(`找不到課程 ${courseId || "(未提供 courseId)"}`);
+				const courseChapters = rowsOf(chapters).filter((chapter) => chapter.courseId === courseId).sort((a, b) => a.order - b.order || a.createdAt - b.createdAt);
+				const chapterIdSet = new Set(courseChapters.map((chapter) => chapter.id));
+				const courseLevels = rowsOf(levels).filter((level) => chapterIdSet.has(level.chapterId));
+				const levelIdSet = new Set(courseLevels.map((level) => level.id));
+				const coursePages = rowsOf(pages).filter((page) => levelIdSet.has(page.levelId));
+				const courseReferences = course.referenceIds.map((id) => references.get(id)).filter((ref) => ref !== undefined);
+				const referenceFiles = new Map();
+				if (withReferences) {
+					for (const ref of courseReferences) {
+						if (ref.kind !== "file") continue;
+						const result = await readReferenceFile(ref);
+						if (result === null || result.tooLarge === true) referenceFiles.set(ref.id, null);
+						else referenceFiles.set(ref.id, { name: ref.path !== "" ? basename(ref.path) : ref.title, data: result.data });
+					}
+				}
+				const pkg = buildCoursePackage(course, { chapters: courseChapters, levels: courseLevels, pages: coursePages, references: courseReferences }, { withReferences, exportedAt: now(), referenceFiles });
+				const warnings = [...pkg.warnings];
+				if (withReferences) {
+					for (const ref of courseReferences) {
+						if (ref.kind === "file" && referenceFiles.get(ref.id) === null) {
+							warnings.push(`參考資料「${ref.title}」的檔案內容無法讀取或超過大小上限（${formatBytes(MAX_PACKAGE_FILE)}），僅匯出中繼資料`);
+						}
+					}
+				}
+				const slug = courseSlug(cleanText(input?.slug, 80) ?? course.title);
+				let outPath;
+				if (target === "zip") {
+					const fileName = safeFileName(cleanText(input?.fileName, 200) ?? `${slug}.zip`);
+					outPath = resolve(destDir, fileName.toLowerCase().endsWith(".zip") ? fileName : `${fileName}.zip`);
+					await mkdir(destDir, { recursive: true });
+					await writeFile(outPath, zipCreate(pkg.files));
+				} else {
+					outPath = resolve(destDir, slug);
+					let existing = [];
+					try { existing = await readdir(outPath); } catch (error) { if (error?.code !== "ENOENT") throw error; }
+					if (existing.length > 0) throw new Error(`匯出目的地目錄已存在且非空：${outPath}（請換一個 path 或先移除）`);
+					for (const file of pkg.files) {
+						const targetPath = resolve(outPath, file.name);
+						await mkdir(dirname(targetPath), { recursive: true });
+						await writeFile(targetPath, file.data);
+					}
+				}
+				const bytes = target === "zip" ? (await stat(outPath)).size : pkg.files.reduce((sum, file) => sum + file.data.length, 0);
+				return {
+					ok: true,
+					summary: `已匯出課程「${course.title}」為 ${target === "zip" ? "Zip" : "目錄"}（${formatBytes(bytes)}${withReferences ? `，含 ${pkg.stats.references} 份教材` : "，未含教材"}）→ ${outPath}（進度與答題紀錄未匯出）${warnings.length > 0 ? `；${warnings.length} 則警告` : ""}`,
+					course: { id: course.id, title: course.title },
+					package: { path: outPath, format: target, bytes, includesReferences: withReferences, stats: pkg.stats, warnings },
+				};
+			});
+		},
+
+		async courseImport(input) {
+			await storeReady;
+			if (domain === null) return err(storeError || "學習存儲不可用");
+			return serial(async () => {
+				const sourcePath = String(input?.path ?? "").trim();
+				if (sourcePath === "") throw new Error("匯入需要來源 path（Zip 檔或含 course.json 的目錄）");
+				if (!isAbsolute(sourcePath)) throw new Error(`匯入來源 path 必須是絕對路徑：${sourcePath}`);
+				let sourceInfo;
+				try { sourceInfo = await stat(sourcePath); } catch { throw new Error(`匯入來源不存在：${sourcePath}`); }
+				const fileMap = new Map();
+				if (sourceInfo.isDirectory()) {
+					const manifestBytes = await readPackageDiskFile(sourcePath, "course.json");
+					if (manifestBytes === null) throw new Error(`不是課程包：${sourcePath} 缺少 course.json`);
+					fileMap.set("course.json", manifestBytes);
+					const refsBytes = await readPackageDiskFile(sourcePath, "references/references.json");
+					if (refsBytes !== null) fileMap.set("references/references.json", refsBytes);
+				} else {
+					const zipBuffer = await readFile(sourcePath);
+					if (zipBuffer.length > MAX_PACKAGE_ZIP_FILE) throw new Error(`Zip 檔過大（上限 ${formatBytes(MAX_PACKAGE_ZIP_FILE)}）`);
+					for (const entry of zipParse(zipBuffer)) fileMap.set(entry.name, entry.data);
+					if (!fileMap.has("course.json")) throw new Error("不是課程包：Zip 中找不到 course.json");
+				}
+				let manifest;
+				try { manifest = validateCourseManifest(JSON.parse(Buffer.from(fileMap.get("course.json")).toString("utf8"))); }
+				catch (error) { throw new Error(`course.json 驗證失敗：${String(error?.message ?? error)}`); }
+				let packageReferences = [];
+				if (fileMap.has("references/references.json")) {
+					try { packageReferences = validatePackageReferences(JSON.parse(Buffer.from(fileMap.get("references/references.json")).toString("utf8"))); }
+					catch (error) { throw new Error(`references.json 驗證失敗：${String(error?.message ?? error)}`); }
+				}
+				const readPackageFile = async (name) => {
+					const cached = fileMap.get(name);
+					if (cached !== undefined) return cached;
+					if (sourceInfo.isDirectory()) return readPackageDiskFile(sourcePath, name);
+					return null;
+				};
+				const { courses, chapters, levels, pages, references } = tables();
+				const title = cleanText(input?.title, MAX_TITLE) ?? manifest.title;
+				const course = {
+					id: shortId(), title, description: manifest.description, tags: manifest.tags,
+					referenceIds: [], order: nextOrder(courses, null), createdAt: now(), updatedAt: now(),
+				};
+				await courses.put(course.id, course);
+				const stats = { chapters: 0, levels: 0, pages: 0, questions: 0, references: 0 };
+				const warnings = [];
+				for (const chapterSpec of manifest.chapters) {
+					const chapter = { id: shortId(), courseId: course.id, title: chapterSpec.title, description: chapterSpec.description, order: chapterSpec.order, createdAt: now(), updatedAt: now() };
+					await chapters.put(chapter.id, chapter);
+					stats.chapters += 1;
+					for (const levelSpec of chapterSpec.levels) {
+						const level = { id: shortId(), chapterId: chapter.id, title: levelSpec.title, kind: levelSpec.kind, summary: levelSpec.summary, tags: levelSpec.tags, estimatedMinutes: levelSpec.estimatedMinutes, order: levelSpec.order, createdAt: now(), updatedAt: now() };
+						await levels.put(level.id, level);
+						stats.levels += 1;
+						for (const pageSpec of levelSpec.pages) {
+							const page = { id: shortId(), levelId: level.id, title: pageSpec.title, kind: pageSpec.kind, tags: pageSpec.tags, order: pageSpec.order, createdAt: now(), updatedAt: now() };
+							if (pageSpec.question !== undefined) { page.question = pageSpec.question; stats.questions += 1; }
+							else if (pageSpec.explain !== undefined) page.explain = pageSpec.explain;
+							await pages.put(page.id, page);
+							stats.pages += 1;
+						}
+					}
+				}
+				const importedReferenceIds = [];
+				for (const entry of packageReferences) {
+					try {
+						const record = {
+							id: shortId(), title: entry.title, kind: entry.kind,
+							text: entry.text, url: entry.url, path: "", attachment: "",
+							mime: "", sizeBytes: 0, note: entry.note, tags: entry.tags,
+							createdAt: now(), updatedAt: now(),
+						};
+						if (entry.kind === "text") record.sizeBytes = entry.text.length;
+						if (entry.kind === "file") {
+							if (!entry.available || entry.file === "") {
+								warnings.push(`參考資料「${entry.title}」：來源包未含檔案內容，僅匯入中繼資料`);
+							} else {
+								const bytes = await readPackageFile(`references/${entry.file}`);
+								if (bytes === null) {
+									warnings.push(`參考資料「${entry.title}」：來源包中找不到檔案 ${entry.file}`);
+								} else if (attachments !== undefined && attachments !== null && typeof attachments.saveFile === "function") {
+									const ref = await attachments.saveFile({ data: bytes, name: basename(entry.file) });
+									record.attachment = JSON.stringify(ref);
+									record.sizeBytes = bytes.length;
+									record.mime = mimeFromExt(extname(entry.file));
+									const hostPath = attachments.fileHostPath?.(ref);
+									if (typeof hostPath === "string" && hostPath !== "") record.path = hostPath;
+								} else {
+									const stagingRoot = typeof input?.workingDirectory === "string" && input.workingDirectory !== "" ? input.workingDirectory : null;
+									if (stagingRoot === null) throw new Error("attachments 服務不可用，無法保存檔案型參考資料");
+									const stagingDir = resolve(stagingRoot, "learning-imports", `${courseSlug(title)}-${course.id}`);
+									const stagingPath = resolve(stagingDir, safeFileName(entry.file));
+									await mkdir(stagingDir, { recursive: true });
+									await writeFile(stagingPath, bytes);
+									record.path = stagingPath;
+									record.sizeBytes = bytes.length;
+									record.mime = mimeFromExt(extname(entry.file));
+									warnings.push(`參考資料「${entry.title}」：attachments 服務不可用，檔案已复制到 ${stagingPath}`);
+								}
+							}
+						}
+						await references.put(record.id, record);
+						importedReferenceIds.push(record.id);
+						stats.references += 1;
+					} catch (error) {
+						warnings.push(`參考資料「${entry.title}」匯入失敗：${String(error?.message ?? error)}`);
+					}
+				}
+				if (importedReferenceIds.length > 0) {
+					course.referenceIds = importedReferenceIds;
+					await courses.put(course.id, course);
+				}
+				return {
+					ok: true,
+					summary: `已匯入課程「${title}」（${stats.chapters} 章節／${stats.levels} 關卡／${stats.pages} 頁／${stats.questions} 題${packageReferences.length > 0 ? `／${importedReferenceIds.length} 份教材` : ""}）— 進度與答題紀錄從零開始${warnings.length > 0 ? `；${warnings.length} 則警告` : ""}`,
+					course: { id: course.id, title },
+					stats,
+					warnings,
+				};
+			});
+		},
+
 		async workspaceSet(input) {
 			await storeReady;
 			if (domain === null) return err(storeError || "學習存儲不可用");
@@ -1592,6 +2227,8 @@ function apply(ctx) {
 			case "course-add": return ops.courseAdd(input);
 			case "course-update": return ops.courseUpdate(input);
 			case "course-delete": return ops.courseDelete(input);
+			case "course-export": return ops.courseExport(input);
+			case "course-import": return ops.courseImport(input);
 			case "chapter-add": return ops.chapterAdd(input);
 			case "chapter-update": return ops.chapterUpdate(input);
 			case "chapter-delete": return ops.chapterDelete(input);
@@ -1618,7 +2255,7 @@ function apply(ctx) {
 	// ---------------------------------------------------------------- agent tool
 	const TOOL_ACTIONS = [
 		"state", "outline", "page-get", "reference-get", "analytics", "context", "profile-get", "profile-set",
-		"course-add", "course-update", "course-delete",
+		"course-add", "course-update", "course-delete", "course-export", "course-import",
 		"chapter-add", "chapter-update", "chapter-delete",
 		"level-add", "level-update", "level-delete",
 		"page-add", "page-update", "page-delete",
@@ -1632,7 +2269,7 @@ function apply(ctx) {
 	if (tools !== undefined && tools !== null) {
 		ctx.effect(() => tools.register({
 			name: "learning",
-			description: "管理「學習」插件的課程資料（與「學習」頁面同一組操作）。階層：course→chapter→level→page；level 種類 learn（學習）/quiz（測驗）/review（複習）；page 種類 explain（Markdown 說明，支援 $…$ 與 $$…$$ LaTeX）或 question（一頁一題：single 單選 / multi 多選 / input 輸入）。內容由代理撰寫：先用 page-add 建只有標題的大綱（使用者即可看著完整路徑），再逐頁 page-update 填入 explain/question，邊生成邊學。level 無鎖定；level-complete-set 可隨時手动標記/取消完成；全部題目頁答對會自動完成（不覆蓋手动）。input 題 grading:'regex' 本機判定（data.patterns），grading:'agent' 由使用者送到對話後用 attempt-record 記錄判定結果。reference 獨立管理可跨課程綁定（course-update 的 data.referenceSet）；profile 是學習者背景說明（id:'global' 或 'course:<id>'）。結構操作（course/chapter/level/page 的 add/update/delete）的金額欄位都放在 data 對象；刪除會級聯下层內容，參考資料保留。用 action 選擇操作。",
+			description: "管理「學習」插件的課程資料（與「學習」頁面同一組操作）。階層：course→chapter→level→page；level 種類 learn（學習）/quiz（測驗）/review（複習）；page 種類 explain（Markdown 說明，支援 $…$ 與 $$…$$ LaTeX）或 question（一頁一題：single 單選 / multi 多選 / input 輸入）。內容由代理撰寫：先用 page-add 建只有標題的大綱（使用者即可看著完整路徑），再逐頁 page-update 填入 explain/question，邊生成邊學。level 無鎖定；level-complete-set 可隨時手动標記/取消完成；全部題目頁答對會自動完成（不覆蓋手动）。input 題 grading:'regex' 本機判定（data.patterns），grading:'agent' 由使用者送到對話後用 attempt-record 記錄判定結果。reference 獨立管理可跨課程綁定（course-update 的 data.referenceSet）；profile 是學習者背景說明（id:'global' 或 'course:<id>'）。結構操作（course/chapter/level/page 的 add/update/delete）的金額欄位都放在 data 對象；刪除會級聯下层內容，參考資料保留。course-export 將課程封存為 Zip 或目錄（僅內容與大綱，不含進度與答題紀錄）；withReferences 必須明確提供 true/false——先詢問使用者是否連教材一起匯出（部分教材可能來自非開源平台，重新散布可能涉及授權）。course-import 從 Zip 或目錄匯入課程包，建立全新課程（id 全部重新生成）。用 action 選擇操作。",
 			parameters: {
 				type: "object",
 				additionalProperties: false,
@@ -1646,7 +2283,7 @@ function apply(ctx) {
 					scope: { type: "string", description: "Alias for the profile id on profile-get/profile-set ('global' or 'course:<id>')." },
 					data: {
 						type: "object",
-						description: "Operation payload. Key shapes — course-add: {title, description?, tags?, referenceIds?}; chapter-add: {title, description?, order?}; level-add: {title, kind:'learn'|'quiz'|'review', summary?, tags?, estimatedMinutes?, order?}; page-add: {title, kind?:'explain'|'question', explain?:{markdown}, question?:{type:'single'|'multi'|'input', prompt, options?:[{id,text,correct}], shuffle?, hint?, explanation?, multiline?, grading?:'regex'|'agent', patterns?:[regex], caseSensitive?, acceptNote?}} (provide explain/question content or kind; content updates switch the kind); page-update: {title?, order?, explain?, question?}; level-complete-set: {completed:boolean}; attempt-record: {correct:boolean, answerSummary?, via?:'agent'}; reference-add: {title, kind:'text'|'link'|'file', text?, url?, path?, note?, tags?}; profile-set: {text}.",
+						description: "Operation payload. Key shapes — course-add: {title, description?, tags?, referenceIds?}; course-export: {withReferences:boolean (required — ask the user first), target?:'zip'|'dir', path?:destination directory (relative resolves against the session directory), fileName?:zip name, slug?:package name}; course-import: {path:zip file or package directory, title?:override the imported course name}; chapter-add: {title, description?, order?}; level-add: {title, kind:'learn'|'quiz'|'review', summary?, tags?, estimatedMinutes?, order?}; page-add: {title, kind?:'explain'|'question', explain?:{markdown}, question?:{type:'single'|'multi'|'input', prompt, options?:[{id,text,correct}], shuffle?, hint?, explanation?, multiline?, grading?:'regex'|'agent', patterns?:[regex], caseSensitive?, acceptNote?}} (provide explain/question content or kind; content updates switch the kind); page-update: {title?, order?, explain?, question?}; level-complete-set: {completed:boolean}; attempt-record: {correct:boolean, answerSummary?, via?:'agent'}; reference-add: {title, kind:'text'|'link'|'file', text?, url?, path?, note?, tags?}; profile-set: {text}.",
 					},
 					q: { type: "string", description: "Unused (reserved)." },
 					limit: { type: "integer", minimum: 1, maximum: 200, description: "analytics: wrong-book cap (default 50)." },
@@ -1685,6 +2322,19 @@ function apply(ctx) {
 						const directory = await ctx.workingDirectory.ensure(exec.agent, exec.signal);
 						input.path = resolve(directory, input.path.trim());
 					} catch { /* keep the raw path; ops validate existence best-effort */ }
+				}
+				// Export/import resolve their path against the session directory too; import also receives the
+				// directory so file references can be staged there when the attachments service is missing.
+				if (action === "course-export" || action === "course-import") {
+					try {
+						const directory = await ctx.workingDirectory.ensure(exec.agent, exec.signal);
+						if (typeof input.path === "string" && input.path.trim() !== "" && !isAbsolute(input.path.trim())) {
+							input.path = resolve(directory, input.path.trim());
+						} else if (action === "course-export" && (input.path === undefined || input.path === null || String(input.path).trim() === "")) {
+							input.path = directory;
+						}
+						if (action === "course-import") input.workingDirectory = directory;
+					} catch { /* ops validate absolute paths and fail with a clear error */ }
 				}
 				const result = await dispatch(action, input);
 				void exec;
@@ -1727,4 +2377,4 @@ function mimeFromExt(ext) {
 }
 //#endregion
 
-export { apply, inject, renderMarkdown, renderKatex, validateQuestion, validateExplain, pageReady, WRONG_REVEAL_AFTER, DOMAIN_SPEC };
+export { apply, inject, renderMarkdown, renderKatex, validateQuestion, validateExplain, pageReady, WRONG_REVEAL_AFTER, DOMAIN_SPEC, courseSlug, safeFileName, zipCreate, zipParse, buildCoursePackage, validateCourseManifest, validatePackageReferences, PACKAGE_FORMAT, PACKAGE_VERSION };

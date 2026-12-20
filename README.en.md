@@ -12,13 +12,14 @@ A **Learning** plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deep
 - **Ask the agent**: a button in the level view sends the current course → chapter → level → page context together with your question into the conversation (docked side by side in right-sidebar mode); the agent can also read where you are with the `context` action.
 - **Analytics**: wrong-answer book (unresolved/resolved), per-tag strength/weakness accuracy, 14-day practice activity; the agent uses it to add review levels.
 - **Reference library**: managed independently, bindable across courses; text, URLs or uploaded files.
+- **Course export & import**: seal a course into a Zip or directory package (`dsh-course` format), publish it to GitHub or share it directly so others can import and learn together. Before exporting, the agent always confirms whether to bundle reference materials (some come from non-open platforms — check redistribution rights yourself). Learning progress and answer records are never packaged; the importer starts fresh.
 - **Learner profile**: one global background/needs note plus optional per-course notes, read by the agent when building personalized courses.
 - **Markdown + LaTeX**: rendered with `marked` (GFM) and `katex`, allowlist-sanitized before display.
 - **Local data**: everything lives in the DSH profile storage domain and survives restarts and upgrades; the plugin makes no external network calls.
 
 ## Agent skill
 
-This repository ships the agent's operating manual at [`skill/dsh-learning/SKILL.md`](./skill/dsh-learning/SKILL.md): course planning (ask first, outline next), page-by-page generation, question specs, content guidelines (never use untaught knowledge, hints never restate the answer, …) and analytics-driven review scheduling. Install it into DSH's skills directory:
+This repository ships the agent's operating manual at [`skill/dsh-learning/SKILL.md`](./skill/dsh-learning/SKILL.md): course planning (ask first, outline next), page-by-page generation, question specs, content guidelines (never use untaught knowledge, hints never restate the answer, …), analytics-driven review scheduling, and course export/import (Zip/GitHub — reference materials bundled only after confirming with the user). Install it into DSH's skills directory:
 
 ```bash
 mkdir -p ~/.dsh/skills
@@ -40,7 +41,7 @@ Dependencies (`katex`, `marked`, `zod`) are installed from npm automatically. On
 ## Usage
 
 - The **Learning** entry in the left sidebar opens the main page; you can also dock the learning page in the right sidebar beside the conversation.
-- The course menu (top): course list, create course, reference library, learner profile, analytics, conversation workspace.
+- The course menu (top): course list, create course, reference library, learner profile, analytics, import/export course, conversation workspace.
 - Full documentation: [docs/DETAIL.md](./docs/DETAIL.md) (Chinese).
 
 ## Development

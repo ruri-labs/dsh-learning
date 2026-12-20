@@ -66,6 +66,8 @@ window.__ModuleLoader__.load({
       'workspace.unset': 'Unspecified (follow current)',
       'workspace.hint': 'Course-planning and other new-conversation requests open in this workspace by default.',
       'course.analytics': 'Learning analytics',
+      'course.export': 'Export course',
+      'course.import': 'Import course',
       'course.delete': 'Delete course',
       'course.deleteConfirm': 'Confirm delete (chapters and levels too)?',
       'course.bind': 'Bind to this course',
@@ -171,6 +173,8 @@ window.__ModuleLoader__.load({
       'workspace.unset': '不指定（跟隨當前）',
       'workspace.hint': '規劃課程等開新對話的請求預設開在這個工作區。',
       'course.analytics': '學習分析',
+      'course.export': '匯出課程',
+      'course.import': '匯入課程',
       'course.delete': '刪除課程',
       'course.deleteConfirm': '確認刪除？（章節與關卡一併刪除）',
       'course.bind': '綁定到此課程',
@@ -547,6 +551,9 @@ body[data-ds-dark-theme] .dshln-app {
     }
     function IconUpload({ size = 14 }) {
       return h('svg', svgProps(size), h('path', { d: 'M8 10.4V3.2M5.2 6 8 3.2 10.8 6M3 10.8v1.6a1.2 1.2 0 0 0 1.2 1.2h7.6a1.2 1.2 0 0 0 1.2-1.2v-1.6' }));
+    }
+    function IconDownload({ size = 14 }) {
+      return h('svg', svgProps(size), h('path', { d: 'M8 3.2v7.2M5.2 7.6 8 10.4l2.8-2.8M3 10.8v1.6a1.2 1.2 0 0 0 1.2 1.2h7.6a1.2 1.2 0 0 0 1.2-1.2v-1.6' }));
     }
     function IconAsk({ size = 14 }) {
       return h('svg', svgProps(size),
@@ -991,6 +998,14 @@ body[data-ds-dark-theme] .dshln-app {
                 onProfile: () => { setMenuOpen(false); setDialog('profile'); },
                 onWorkspace: () => { setMenuOpen(false); setDialog('workspace'); },
                 onAnalytics: () => { setMenuOpen(false); setDialog('analytics'); },
+                onImportCourse: () => {
+                  setMenuOpen(false);
+                  promptSession(`請使用 dsh-learning Skill 的「課程匯入」流程：先向使用者確認要匯入的課程包來源（Zip 檔路徑、目錄路徑或 GitHub 網址），再依 Skill 流程執行 course-import。匯入會建立全新課程，不影響現有課程與進度。`);
+                },
+                onExportCourse: () => {
+                  setMenuOpen(false);
+                  promptSession(`請使用 dsh-learning Skill 的「課程匯出與分享」流程，匯出課程「${course.title}」（courseId=${course.id}）：先詢問使用者——(1) 是否要連教材（參考資料）一起匯出（提醒：部分教材可能來自非開源平台，重新散布需自行確認授權；公開分享建議只含可再散布的教材）、(2) 輸出形式（Zip 封存或 GitHub 儲存庫）與存放位置／公開層級，然後執行 course-export。學習進度與答題紀錄不會匯出。`);
+                },
                 onDeleteCourse: async () => {
                   try {
                     await mutate('course-delete', { id: courseId });
@@ -1051,7 +1066,7 @@ body[data-ds-dark-theme] .dshln-app {
     }
     //#endregion
     //#region course menu
-    function CourseMenu({ t, data, courseId, workspaceLabel, onOpenCourse, onCreate, onReferences, onProfile, onWorkspace, onAnalytics, onDeleteCourse }) {
+    function CourseMenu({ t, data, courseId, workspaceLabel, onOpenCourse, onCreate, onReferences, onProfile, onWorkspace, onAnalytics, onImportCourse, onExportCourse, onDeleteCourse }) {
       const [confirming, setConfirming] = useState(false);
       useEffect(() => {
         if (!confirming) return undefined;
@@ -1082,9 +1097,13 @@ body[data-ds-dark-theme] .dshln-app {
           h('span', { style: { marginLeft: 'auto', color: 'var(--dsw-alias-label-secondary)', fontSize: 11.5 } }, workspaceLabel)),
         h('button', { type: 'button', role: 'menuitem', className: 'dshln-menu-row', onClick: onAnalytics },
           h('span', { className: 'dshln-menu-icon' }, h(IconChart)), h('span', null, t('course.analytics'))),
+        h('button', { type: 'button', role: 'menuitem', className: 'dshln-menu-row', onClick: onImportCourse },
+          h('span', { className: 'dshln-menu-icon' }, h(IconDownload)), h('span', null, t('course.import'))),
         courseId !== null
           ? h(React.Fragment, null,
             h('div', { className: 'dshln-menu-sep' }),
+            h('button', { type: 'button', role: 'menuitem', className: 'dshln-menu-row', onClick: onExportCourse },
+              h('span', { className: 'dshln-menu-icon' }, h(IconUpload)), h('span', null, t('course.export'))),
             h('button', {
               type: 'button', role: 'menuitem',
               className: confirming ? 'dshln-menu-row danger' : 'dshln-menu-row',
